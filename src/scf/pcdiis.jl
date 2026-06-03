@@ -26,13 +26,21 @@ For now, there is no history management implemented except for a maximal depth.
 """
 
 @kwdef struct PcdiisAcceleration
-    errorhistory::Vector = [] #error vectors
-    statehistory::Vector = [] #gauge fixed orbitals
-    B::Vector            = [] #stores B_ij = Tr(e_ie_j*) for each kpoint
+	errorhistory::Vector{Vector{Matrix{ComplexF64}}} = [] #error vectors
+	statehistory::Vector{Vector{Matrix{ComplexF64}}} = [] #gauge fixed orbitals
+    B::Vector{Matrix{Float64}}               = [] #stores B_ij = Tr(e_ie_j*) for each kpoint
 
-    depth::Int           = 10 #maximal depth of Pcdiis accelerator
-    ψ_ref                = nothing #reference states. Have to be set manually when 
-#calling self_consistent_field() with the scf_pcdiis_solver()
+    depth::Int8                              = 10 #maximal depth of Pcdiis accelerator
+    ψ_ref                                    = Vector{Matrix{ComplexF64}}() #reference states. 
+    switch                                   = false
+    nb                                       = 0 
+
+    #data collection for debugging:
+    fock::Vector{Matrix{ComplexF64}}         = []
+    history::Dict{String, Vector} = Dict(
+        "err"           => Float64[],
+        "energy"        => Float64[],
+    )
 end
 
 function Base.deleteat!(pcdiis::PcdiisAcceleration, idx)
@@ -59,14 +67,19 @@ function Base.push!(pcdiis::PcdiisAcceleration, cₙ, ψ_gfₙ)
 end
 
 @timing "Pcdiis acceleration" function (pcdiis::PcdiisAcceleration)(fxₙ, infoₙ,finfoₙ)
-	if pcdiis.depth <= 1 || isnothing(pcdiis.ψ_ref) || isnothing(infoₙ.ψ)
+	if pcdiis.depth <= 1 || isnothing(infoₙ.ψ)
+        push!(pcdiis.history["err"], 1e3)
+        push!(pcdiis.history["energy"],  Float64(finfoₙ.energies.total))
 		return fxₙ, finfoₙ
 	end
+
 
 	ψ = finfoₙ.ψ
 	ψ_old = infoₙ.ψ
 	occ = finfoₙ.occupation
 	H = finfoₙ.ham
+
+    isempty(pcdiis.ψ_ref) && append!(pcdiis.ψ_ref, [ψk[:, begin:max(pcdiis.nb, size(ψ_old,2))] for ψk in ψ_old])
 
 	#creating maks to obtain occupied orbitals only
 	#will fail if non-integer occupations are provided
@@ -93,8 +106,12 @@ end
 		push!(k_errors, C)
 	end
 
+    push!(pcdiis.fock, pcdiis.ψ_ref[1]' * (finfoₙ.ham.blocks[1] * pcdiis.ψ_ref[1]))
+
 	if isempty(pcdiis.errorhistory) 
 		push!(pcdiis, k_errors, k_states)
+        	push!(pcdiis.history["err"], pcdiis.B[1][end, end])
+        	push!(pcdiis.history["energy"],        Float64(finfoₙ.energies.total))
 		return fxₙ, finfoₙ
 	else
 		push!(pcdiis, k_errors, k_states)
@@ -117,6 +134,7 @@ end
 		pcdiis.B[ik] = b
 	end
 
+	if !pcdiis.switch
 	#for now, only one kpoint
 	B = pcdiis.B[1]
 
@@ -132,18 +150,35 @@ end
 	coeffs = sys \ rhs
 	cs = coeffs[2:end]
 
-	for ik in 1:length(ψ)
-		#mixing of pw coefficients of the gauge fixed states ψ_gf
-		mixstate = zeros(ComplexF64, size(ψ[ik][:,mask])...)
-		for ii in 1:length(cs)
-			axpy!(cs[ii],pcdiis.statehistory[ii][ik],mixstate)
-		end
 
-		#orthonormalization
-		ψ[ik][:,mask] = mixstate
-		ψ[ik] = Matrix(qr(ψ[ik]).Q)
+		for ik in 1:length(ψ)
+			#mixing of pw coefficients of the gauge fixed states ψ_gf
+			mixstate = zeros(ComplexF64, size(ψ[ik][:,mask])...)
+			for ii in 1:length(cs)
+				axpy!(cs[ii],pcdiis.statehistory[ii][ik],mixstate)
+			end
+
+			#not sure how to deal with this step exactly yet...
+			q = Matrix(qr(mixstate).Q)
+			q_ψ = q' * ψ[ik][:,mask]
+			u,s,v = svd(q_ψ)
+			rotation = u * v'
+			result = q * rotation
+
+			ψ[ik][:,mask] = result
+			#ψ[ik][:,mask] = mixstate
+			#ψ[ik] = Matrix(qr(ψ[ik]).Q)
+		end
 	end
 
+        push!(pcdiis.history["err"], pcdiis.B[1][end, end])
+        push!(pcdiis.history["energy"],        Float64(finfoₙ.energies.total))
+
 	#density needs to be updated after mixing states
-	return compute_density(H.basis, ψ, occ), finfoₙ
+
+	if pcdiis.switch
+		return fxₙ, finfoₙ
+	else
+		return compute_density(H.basis, ψ, occ), finfoₙ
+	end
 end

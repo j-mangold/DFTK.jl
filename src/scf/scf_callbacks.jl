@@ -144,7 +144,7 @@ function (conv::ScfConvergenceEnergy)(info)
     end
     length(info.history_Etot) < 2 && return false
     ΔE = (info.history_Etot[end-1] - info.history_Etot[end])
-    ΔE < conv.tolerance
+    abs(ΔE) < conv.tolerance
 end
 
 """

@@ -91,29 +91,90 @@ This also changes info.ψ!
 [^HLY17]: Hu, Lin, Yang. Journal of chemical theory and computation **13.11**, 5458-5467 (2017) DOI [10.1021/acs.jctc.7b00892](https://doi.org/10.1021/acs.jctc.7b00892) 
 """
 
-function scf_pcdiis_solver(; m_start::Integer=1, ψ_ref=nothing, kwargs...)
+function scf_pcdiis_solver(; m_start::Integer=1, ψ_ref=Vector{Matrix{ComplexF64}}(), on_history = nothing, fock=nothing, nb=0, kwargs...)
     function pcdiis(f, x0, info0; maxiter)
         x = x0
         info = info0
 
-	acceleration = PcdiisAcceleration(; ψ_ref=ψ_ref, kwargs...)
+	    acceleration = PcdiisAcceleration(; ψ_ref=ψ_ref, nb=nb, kwargs...)
         for i = 1:maxiter
             fx, finfo = f(x, info)
 
             if finfo.converged || finfo.timedout
-		info = finfo
+		        info = finfo
                 break
             end
 
             if i < m_start
                 @debug "Skipping Pcdiis acceleration in iteration $i"
                 x = fx
-		info = finfo
+		        info = finfo
             else 
                 @debug "Using Pcdiis acceleration in iteration $i"
-		x, info = acceleration(fx, info, finfo)
+		        x, info = acceleration(fx, info, finfo)
             end
         end
+	    isnothing(on_history) || on_history(acceleration.history)
+        isnothing(fock) || append!(fock, acceleration.fock)
+        (; fixpoint=x, info)
+    end
+end
+
+function scf_startguess_solver(; miniter=5, kwargs...)
+    function pcdiis(f, x0, info0; maxiter)
+        x = x0
+        info = info0
+
+        for i = 1:maxiter
+            fx, finfo = f(x, info)
+
+            if i == miniter 
+		        info = finfo
+                break
+            end
+
+		    info = finfo
+        end
+        (; fixpoint=x, info)
+    end
+end
+
+#function save_pcdiis_history(path::String, history::Dict)
+#    npzwrite(path, Dict(
+#        "err" => Float64.(history["err"]),
+#        "energy"        => Float64.(history["energy"]),
+#        "comu"        => Matrix{ComplexF64}.(history["comu"])
+#    ))
+#    @info "Pcdiis history saved to $path"
+#end
+
+function scf_cdiis_solver(; m_start::Integer=1,nb=0, on_history = nothing, kwargs...)
+    function cdiis(f, x0, info0; maxiter)
+        x = x0
+        info = info0
+
+	    acceleration = CdiisAcceleration(;nb=nb, kwargs...)
+        for i = 1:maxiter
+            fx, finfo = f(x, info)
+
+            if finfo.converged || finfo.timedout
+		        info = finfo
+                break
+            end
+
+            if i < m_start
+                @debug "Skipping Pcdiis acceleration in iteration $i"
+                x = fx
+		        info = finfo
+            else 
+                @debug "Using Pcdiis acceleration in iteration $i"
+		        x, info = acceleration(fx, info, finfo)
+            end
+        end
+        print("I did this still \n\n")
+        print(acceleration.history)
+
+	    !isnothing(on_history) && on_history(acceleration.history)
         (; fixpoint=x, info)
     end
 end

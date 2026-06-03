@@ -1,10 +1,8 @@
 using DFTK
 using TimerOutputs: reset_timer!, print_timer
-using NPZ
 using LinearAlgebra
 using PseudoPotentialData
 using AtomsBuilder
-using GLMakie
 
 pd_pbe_family = PseudoFamily("dojo.nc.sr.pbe.v0_5.stringent.upf")
 
