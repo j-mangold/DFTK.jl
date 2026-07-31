@@ -22,10 +22,18 @@ First draft of subspace Cdiis implementation in DFTK
     nb::Int8              = 0
 
     #field to collect stuff for debugging purposes
-    history::Dict{String, Vector} = Dict(
+   history::Dict{String, Vector} = Dict(
         "err"           => Float64[],
         "energy"        => Float64[],
-       # "comu"          => Matrix{ComplexF64}[],
+        "comu"          => Matrix{ComplexF64}[],
+        "fock"          => Matrix{ComplexF64}[],
+        "over1"         => Matrix{ComplexF64}[],
+        "over2"         => Matrix{ComplexF64}[],
+        "over3"         => Matrix{ComplexF64}[],
+        "rho"           => Matrix{ComplexF64}[],
+        "psi"           => Matrix{ComplexF64}[],
+        "psiold"        => Matrix{ComplexF64}[],
+        "sys"           => Matrix{Float64}[],
     )
 end
 
@@ -45,7 +53,7 @@ end
 
 function Base.push!(cdiis::CdiisAcceleration, cₙ, ψₙ, hₙ)
     push!(cdiis.errorhistory, cₙ)
-    push!(cdiis.statehistory, ψₙ)
+    push!(cdiis.statehistory, deepcopy(ψₙ))
     push!(cdiis.hamilhistory, hₙ)
 
     length(cdiis.errorhistory) > cdiis.depth && popfirst!(cdiis)
@@ -74,30 +82,27 @@ end
 	hamils::Vector = []
 	errors::Vector = []
 
+    push!(cdiis.history["psi"],    ψ[1])
+    push!(cdiis.history["psiold"],    ψ_old[1])
+    C = 0
+    hamil = 0
+    ρ = 0
+
+    push!(cdiis.history["over1"],    ψ_old[1]' * ψ[1])
+
 	for ik in 1:length(ψ)
 		k_trafos::Vector = []
 		
 		#Orthonormalize states:
-		#overlap = ψ[ik][:,begin:cdiis.nb]' * ψ[ik][:,begin:cdiis.nb]
-		#A = Symmetric(overlap)^(-0.5)
-		#ψ[ik][:,begin:cdiis.nb] = ψ[ik][:,begin:cdiis.nb] * A
-
+		overlap = ψ[ik][:,begin:cdiis.nb]' * ψ[ik][:,begin:cdiis.nb]
+		A = Symmetric(overlap)^(-0.5)
+		ψ[ik][:,begin:cdiis.nb] = ψ[ik][:,begin:cdiis.nb] * A
 
 		#Save Hamiltonian Matrix elements after subspace diagonalization
 		hamil  = ψ[ik][:,begin:cdiis.nb]' * (H.blocks[ik] * ψ[ik][:,begin:cdiis.nb])
 		λ, U = eigen(Hermitian(hamil))
-        print("hamilton diagonal? \n")
-        print(isapprox(hamil, Diagonal(λ)))
-        print("\n")
-		#ψ[ik][:,begin:cdiis.nb] = ψ[ik][:,begin:cdiis.nb] * U
-		#hamil = Diagonal(λ)
+        hamil = Diagonal(λ)
 		push!(hamils, hamil)
-
-		#checking orthonormality
-		#push!(O_history, ψ[ik][:,begin:nb]' * ψ[ik][:,begin:nb] - unity)
-        print("states orthonormal? \n")
-        print(isapprox(ψ[ik][:,begin:cdiis.nb]' * ψ[ik][:,begin:cdiis.nb], unity))
-        print("\n")
 
 		#Compute transformations:
 		for it in 1:length(cdiis.statehistory)
@@ -116,9 +121,13 @@ end
 	end
 
 	if isempty(cdiis.errorhistory) 
-		push!(cdiis, errors, ψ, hamils)
+        push!(cdiis, errors, deepcopy(ψ), hamils)
         	push!(cdiis.history["err"], cdiis.B[1][end, end])
         	push!(cdiis.history["energy"],        Float64(finfoₙ.energies.total))
+            push!(cdiis.history["comu"],    C)
+            push!(cdiis.history["fock"],    hamil)
+            push!(cdiis.history["rho"],    ρ)
+            push!(cdiis.history["sys"], cdiis.B[1])
 		return fxₙ, finfoₙ
 	else
 		push!(cdiis, errors, ψ, hamils)
@@ -174,26 +183,26 @@ end
 			λ, U = eigen(Hermitian(mixhamil))
 
 			#rotate states accordingly
-			ψ[ik][:,begin:cdiis.nb] = ψ[ik][:,begin:cdiis.nb] * U
-            print("states orthonormal after rotation? \n")
-            print(isapprox(ψ[ik][:,begin:cdiis.nb]' * ψ[ik][:,begin:cdiis.nb], unity))
-            print("\n")
-            print("rotation correct? \n")
-            print(isapprox(U' * mixhamil * U,  Diagonal(λ)))
-            print("\n")
+			result = ψ[ik][:,begin:cdiis.nb] * U
+            push!(cdiis.history["over2"],    ψ[1]' * result)
+            ψ[ik][:,begin:cdiis.nb] = result
+
 		end
 	end
 
-        print(typeof(cdiis.errorhistory[end][1]))
+        push!(cdiis.history["over3"],    ψ_old[1]' * ψ[1])
         push!(cdiis.history["err"], cdiis.B[1][end, end])
         push!(cdiis.history["energy"],        Float64(finfoₙ.energies.total))
-        #push!(cdiis.history["comu"],    cdiis.errorhistory[end][1])
+        push!(cdiis.history["comu"],    C)
+        push!(cdiis.history["fock"],    hamil)
+        push!(cdiis.history["rho"],    ρ)
+        push!(cdiis.history["sys"], cdiis.B[1])
 
 	#density needs to be updated after mixing states
 
 	if cdiis.switch
 		return fxₙ, finfoₙ
 	else
-		return compute_density(H.basis, ψ, occ), finfoₙ
+        return compute_density(H.basis, ψ, occ), finfoₙ
 	end
 end
