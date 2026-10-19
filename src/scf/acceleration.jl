@@ -82,6 +82,8 @@ end
 abstract type AccelerationType end
 struct PcdiisType   <: AccelerationType end
 struct AndersonType <: AccelerationType end
+struct EdiisType    <: AccelerationType end
+struct CdiisType    <: AccelerationType end
 
 struct Acceleration{T<:AccelerationType}
     type::T
@@ -189,8 +191,241 @@ function accelerate(acc::Acceleration{PcdiisType}, xₙ, fxₙ, info)
     fxₙ
 end
 
+##### Dispatch to subspace EDIIS ########
+ 
+init_specifics(::EdiisType; kwargs...) = 
+    Dict{Symbol,Any}()
+
+function accelerate(acc::Acceleration{EdiisType}, xₙ, fxₙ, info)
+    if acc.memory.depth == 0 || acc.memory.errorfactor ≤ 1 || acc.memory.maxcond ≤ 1 || isnothing(xₙ.F) || isnothing(xₙ.D)
+        return fxₙ
+    end
+    mem = acc.memory
+
+    energy = info.history_Etot[end]
+    error = norm(fxₙ.F * fxₙ.D - fxₙ.D * fxₙ.F)
+
+    # Memory layout:
+    #   mem.iterates[i]  – SCF state carrying (Dᵢ, Fᵢ)
+    #   mem.residuals[i] – total energy Eᵢ  (repurposed storage slot)
+    #   mem.errors[i]    – commutator norm ‖[Fᵢ, Dᵢ]‖ (drives adapt_memory)
+    push!(mem, fxₙ, energy, error)
+
+    # A single stored point gives no mixture to optimise
+    length(mem) < 2 && return fxₙ
+
+    # Drop iterates whose commutator error greatly exceeds the current best
+    adapt_memory(mem)
+    n = length(mem)
+
+    # Heavy pruning can leave a single entry; nothing to mix in that case
+    n < 2 && return mem.iterates[end]
+
+    # ── Build the EDIIS B-matrix ──────────────────────────────────────────────
+    # B[i,j] = Tr[(Fᵢ − Fⱼ)(Dᵢ − Dⱼ)]; symmetric, zero diagonal.
+    # real(dot(ΔF, ΔD)) computes this as a Frobenius inner product in O(Nᵦ²)
+    # rather than forming the full matrix product in O(Nᵦ³).
+    T = real(eltype(fxₙ.D))
+    B = zeros(T, n, n)
+    for i in 1:n, j in (i + 1):n
+        ΔF      = mem.iterates[i].F - mem.iterates[j].F
+        ΔD      = mem.iterates[i].D - mem.iterates[j].D
+        B[i, j] = real(dot(ΔF, ΔD))   # = Tr[(Fᵢ−Fⱼ)(Dᵢ−Dⱼ)] for sym./Hermitian F, D
+        B[j, i] = B[i, j]
+    end
+
+    # Stored energies form the linear term in f(c)
+    E_vec = Float64[mem.residuals[i] for i in 1:n]
+
+    # ── Solve the EDIIS QP and form the interpolated state ────────────────────
+    c     = ediis_solve_qp(E_vec, B)
+
+    # ── Stagnation check ──────────────────────────────────────────────────────
+    # If the newest iterate receives zero weight the interpolated Fock F̃ is
+    # identical to the previous step's F̃ and the SCF is trapped in a cycle.
+    # Replace c with a non-optimal but progressing solution.
+    if c[end] < 1e-10
+        @debug "EDIIS: newest iterate has zero weight — applying stagnation fallback"
+        c = ediis_fallback_coefficients(E_vec, B)
+    end
+
+    D_mix = sum(c[i] * mem.iterates[i].D for i in 1:n)
+    F_mix = sum(c[i] * mem.iterates[i].F for i in 1:n)
+
+    # Return state with interpolated (D̃, F̃).
+    # Works as-is for a NamedTuple state (; D=…, F=…).
+    # ↓ For a custom struct use e.g. typeof(fxₙ)(D_new, F_new) instead.
+    return (; D = D_mix, F = F_mix)
+end
+# ─────────────────────────────────────────────────────────────────────────────
+
+"""
+    ediis_solve_qp(E, B) -> c
+
+Solve the EDIIS quadratic programme
+
+    min  E·c − ½cᵀBc    s.t.  c ≥ 0,  Σcᵢ = 1
+
+by exhaustive enumeration of all 2ⁿ−1 non-empty free sets S ⊆ {1,…,n}.
+For each S the equality-constrained KKT system
+
+    ⎡ Bₛ  1 ⎤  ⎡ c ⎤   ⎡ Eₛ ⎤
+    ⎣ 1ᵀ  0 ⎦  ⎣ λ ⎦ = ⎣  1 ⎦
+
+is solved; only admissible solutions (all cᵢ ≥ 0) are kept.
+The admissible solution with the lowest objective is returned.  Exact for n ≲ 15.
+
+Reference: Kudin, Scuseria & Cancès, J. Chem. Phys. 116, 8255 (2002), eq. (16).
+"""
+function ediis_solve_qp(E::AbstractVector, B::AbstractMatrix)
+    n = length(E)
+    n == 1 && return [1.0]
+
+    best_c   = fill(1.0 / n, n)                               # uniform fallback
+    best_val = dot(E, best_c) - 0.5 * dot(best_c, B * best_c)
+
+    for mask in 1:(1 << n) - 1
+        free = [i for i in 1:n if (mask >> (i - 1)) & 1 == 1]
+        m    = length(free)
+
+        M   = [B[free, free]  ones(m, 1)
+               ones(1, m)     0.0       ]
+        rhs = [E[free]; 1.0]
+
+        sol    = try M \ rhs catch; continue end
+        c_free = sol[1:m]
+
+        all(≥(-1e-10), c_free) || continue
+
+        c       = zeros(n)
+        c[free] = max.(c_free, 0.0)
+        c     ./= sum(c)
+
+        val = dot(E, c) - 0.5 * dot(c, B * c)
+        if val < best_val
+            best_val = val
+            best_c   = copy(c)
+        end
+    end
+
+    return best_c
+end
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+
+"""
+    ediis_fallback_coefficients(E, B) -> c
+
+Fallback used when ediis_solve_qp assigns zero weight to the newest iterate
+(index n), which would trap the SCF in a cycle.
+
+Starting from c = eₙ (all weight on the newest iterate), older iterates are
+blended in one at a time via a 1D line search, working backwards i = n−1,…,1:
+
+    d   = eᵢ − c                       (direction toward iterate i)
+    α*  = argmin f(c + α·d),  α ∈ [0,1]
+    c   ← c + α*·d
+
+The 1D objective  g(α) = f(c + αd)  is quadratic in α:
+
+    g(α) = const + α·A − ½α²·C
+    A = E·d − cᵀBd,    C = dᵀBd
+
+For HF, C ≤ 0 (g is convex), so α* = A/C clamped to [0,1].
+For C ≥ 0 (flat/concave) the minimum is at the better endpoint.
+
+Because we always start from eₙ, the newest iterate retains nonzero weight
+throughout (each step scales c[n] by (1−α) ≥ 0), guaranteeing SCF progress.
+
+Reference: Kudin, Scuseria & Cancès, J. Chem. Phys. 116, 8255 (2002),
+           paragraph following eq. (16).
+"""
+function ediis_fallback_coefficients(E::AbstractVector, B::AbstractMatrix)
+    n = length(E)
+
+    # All weight on the newest iterate — it is guaranteed to appear in the output
+    c = zeros(n)
+    c[n] = 1.0
+
+    # Blend in each older iterate via a 1D line search, most recent first
+    for i in (n - 1):-1:1
+        d    = -copy(c)
+        d[i] += 1.0              # d = eᵢ − c
+
+        A = dot(E, d) - dot(c, B * d)    # slope of g at α = 0
+        C = dot(d, B * d)                # −(curvature of g)
+
+        α = if C < -1e-14
+                # g is convex along d (typical for HF): analytic interior minimum
+                clamp(A / C, 0.0, 1.0)
+            else
+                # g is flat or concave along d: minimum is at one of the endpoints
+                val_0 = dot(E, c)     - 0.5 * dot(c,     B * c)
+                c1    = c + d          # = eᵢ
+                val_1 = dot(E, c1)    - 0.5 * dot(c1,    B * c1)
+                val_1 < val_0 ? 1.0 : 0.0
+            end
+
+        c = c + α * d
+    end
+
+    return c
+end
+
+##### Dispatch to CDIIS #################
+
+init_specifics(::CdiisType; kwargs...) = 
+    Dict{Symbol,Any}()
+
+function accelerate(acc::Acceleration{CdiisType}, xₙ, fxₙ, info)
+    if acc.memory.depth == 0 || acc.memory.errorfactor ≤ 1 || acc.memory.maxcond ≤ 1 || isnothing(xₙ.F) || isnothing(xₙ.D)
+        return fxₙ
+    end
+    mem = acc.memory
+
+    commutator = fxₙ.F * fxₙ.D .- fxₙ.D * fxₙ.F
+    error    = norm(commutator)
+    println(error)
+
+    push!(mem, fxₙ, commutator, error)
+
+    length(mem) < 2 && return fxₙ
+
+    adapt_memory(mem)
+    n = length(mem)
+
+    n < 2 && return mem.iterates[end]
+    
+    iters = mem.iterates
+    rs    = mem.residuals
+   
+    B = zeros(Float64, n, n)
+    for i in 1:n, j in i:n
+        B[i,j] = real(tr(rs[i]' * rs[j]))
+        B[j,i] = B[i,j]
+    end
+    M = zeros(Float64, n+1, n+1)
+    rhs = zeros(Float64, n+1)
+    M[2:end,2:end] = B
+    M[2:end, 1]   .= 1.0
+    M[1, 2:end]   .= 1.0
+    rhs[1] = 1
+    coeffs = M\rhs
+    c = coeffs[2:end]
+
+    Dmix = sum(c[i] .* iters[i].D for i in 1:n)
+    Fmix = sum(c[i] .* iters[i].F for i in 1:n)
+
+
+    return (; D = Hermitian(Dmix), F = Hermitian(Fmix))
+end
+
+
+
 ##### Dispatch to Anderson ##############
  
+
 @doc raw"""
 Quick and dirty Anderson implementation. Not particularly optimised.
 
